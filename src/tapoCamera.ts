@@ -520,8 +520,7 @@ export class TAPOCamera extends OnvifCamera {
     new Map();
 
   private async apiRequest<T extends TAPOCameraRequest>(
-    req: T,
-    loginRetryCount = 0
+    req: T
   ): Promise<TAPOCameraResponse> {
     const reqJson = JSON.stringify(req);
 
@@ -534,102 +533,114 @@ export class TAPOCamera extends OnvifCamera {
       this.log.debug("New API request", reqJson);
     }
 
-    const reqPromise = (async () => {
-      try {
-        const url = await this.getAuthenticatedAPIURL(loginRetryCount);
-
-        const fetchParams: Record<string, unknown> = { method: "post" };
-        const isSecureConnection = await this.isSecureConnection();
-
-        if (this.seq && isSecureConnection) {
-          const encryptedRequest: TAPOCameraEncryptedRequest = {
-            method: "securePassthrough",
-            params: {
-              request: Buffer.from(
-                this.encryptRequest(JSON.stringify(req))
-              ).toString("base64"),
-            },
-          };
-          fetchParams.headers = {
-            ...this.getHeaders(),
-            Tapo_tag: this.getTapoTag(encryptedRequest),
-            Seq: this.seq.toString(),
-          };
-          fetchParams.body = JSON.stringify(encryptedRequest);
-          this.seq += 1;
-        } else {
-          fetchParams.body = JSON.stringify(req);
-        }
-
-        const response = await this.fetch(url, fetchParams);
-        const responseDataTmp = await response.json();
-
-        // Apparently the Tapo C200 returns 500 on successful requests,
-        // but it's indicating an expiring token, therefore refresh the token next time
-        if (isSecureConnection && response.status === 500) {
-          this.log.debug(
-            "Stok expired, reauthenticating on next request, setting STOK to undefined"
-          );
-          this.stok = undefined;
-        }
-
-        let responseData: TAPOCameraResponse | null = null;
-
-        if (isSecureConnection) {
-          const encryptedResponse =
-            responseDataTmp as TAPOCameraEncryptedResponse;
-          if (encryptedResponse?.result?.response) {
-            const decryptedResponse = this.decryptResponse(
-              encryptedResponse.result.response
-            );
-            responseData = JSON.parse(
-              decryptedResponse
-            ) as TAPOCameraResponse;
-          }
-        } else {
-          responseData = responseDataTmp as TAPOCameraResponse;
-        }
-
-        this.log.debug(
-          "API response",
-          response.status,
-          JSON.stringify(responseData)
-        );
-
-        // Log error codes
-        if (responseData && responseData.error_code !== 0) {
-          const errorCode = String(responseData.error_code);
-          const errorMessage =
-            errorCode in ERROR_CODES_MAP
-              ? ERROR_CODES_MAP[errorCode as keyof typeof ERROR_CODES_MAP]
-              : "Unknown error";
-          this.log.debug(
-            `API request failed with specific error code ${errorCode}: ${errorMessage}`
-          );
-        }
-
-        if (
-          !responseData ||
-          responseData.error_code === -40401 ||
-          responseData.error_code === -1
-        ) {
-          this.log.debug(
-            "API request failed, reauth now and trying same request again",
-            responseData
-          );
-          this.stok = undefined;
-          return this.apiRequest(req, loginRetryCount + 1);
-        }
-
-        // Success
-        return responseData;
-      } finally {
-        this.pendingAPIRequests.delete(reqJson);
-      }
-    })();
+    const reqPromise = this.performAPIRequest(req, 0).finally(() => {
+      this.pendingAPIRequests.delete(reqJson);
+    });
 
     this.pendingAPIRequests.set(reqJson, reqPromise);
     return reqPromise;
+  }
+
+  private async performAPIRequest(
+    req: TAPOCameraRequest,
+    loginRetryCount: number
+  ): Promise<TAPOCameraResponse> {
+    const url = await this.getAuthenticatedAPIURL(loginRetryCount);
+
+    const fetchParams: Record<string, unknown> = { method: "post" };
+    const isSecureConnection = await this.isSecureConnection();
+
+    if (this.seq && isSecureConnection) {
+      const encryptedRequest: TAPOCameraEncryptedRequest = {
+        method: "securePassthrough",
+        params: {
+          request: Buffer.from(
+            this.encryptRequest(JSON.stringify(req))
+          ).toString("base64"),
+        },
+      };
+      fetchParams.headers = {
+        ...this.getHeaders(),
+        Tapo_tag: this.getTapoTag(encryptedRequest),
+        Seq: this.seq.toString(),
+      };
+      fetchParams.body = JSON.stringify(encryptedRequest);
+      this.seq += 1;
+    } else {
+      fetchParams.body = JSON.stringify(req);
+    }
+
+    const response = await this.fetch(url, fetchParams);
+    const responseDataTmp = await response.json();
+
+    // Apparently the Tapo C200 returns 500 on successful requests,
+    // but it's indicating an expiring token, therefore refresh the token next time
+    if (isSecureConnection && response.status === 500) {
+      this.log.debug(
+        "Stok expired, reauthenticating on next request, setting STOK to undefined"
+      );
+      this.stok = undefined;
+    }
+
+    let responseData: TAPOCameraResponse | null = null;
+
+    if (isSecureConnection) {
+      const encryptedResponse =
+        responseDataTmp as TAPOCameraEncryptedResponse;
+      if (encryptedResponse?.result?.response) {
+        const decryptedResponse = this.decryptResponse(
+          encryptedResponse.result.response
+        );
+        responseData = JSON.parse(
+          decryptedResponse
+        ) as TAPOCameraResponse;
+      }
+    } else {
+      responseData = responseDataTmp as TAPOCameraResponse;
+    }
+
+    this.log.debug(
+      "API response",
+      response.status,
+      JSON.stringify(responseData)
+    );
+
+    // Log error codes
+    if (responseData && responseData.error_code !== 0) {
+      const errorCode = String(responseData.error_code);
+      const errorMessage =
+        errorCode in ERROR_CODES_MAP
+          ? ERROR_CODES_MAP[errorCode as keyof typeof ERROR_CODES_MAP]
+          : "Unknown error";
+      this.log.debug(
+        `API request failed with specific error code ${errorCode}: ${errorMessage}`
+      );
+    }
+
+    if (
+      !responseData ||
+      responseData.error_code === -40401 ||
+      responseData.error_code === -1
+    ) {
+      this.log.debug(
+        "API request failed, reauth now and trying same request again",
+        responseData
+      );
+      this.stok = undefined;
+      if (loginRetryCount < MAX_LOGIN_RETRIES) {
+        return this.performAPIRequest(req, loginRetryCount + 1);
+      }
+      throw new Error(
+        `API request failed after ${
+          loginRetryCount + 1
+        } attempts, last response: ${
+          responseData ? `error_code ${responseData.error_code}` : "empty response"
+        }`
+      );
+    }
+
+    // Success
+    return responseData;
   }
 
   static SERVICE_MAP: Record<
