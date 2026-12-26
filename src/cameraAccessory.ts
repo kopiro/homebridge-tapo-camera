@@ -427,6 +427,12 @@ export class CameraAccessory {
     this.log.debug("Publishing accessory...");
     this.api.publishExternalAccessories(PLUGIN_ID, [this.accessory]);
 
+    // Polls refresh controls and recover ONVIF after a disconnect. RTSP
+    // streaming alone does not consume camera status.
+    if (!Object.keys(this.toggleAccessories).length && !this.isMotionSensorEnabled()) {
+      return;
+    }
+
     // Setup the polling by giving a random delay
     // to avoid all the cameras starting at the same time
     this.log.debug("Setting up polling...");
